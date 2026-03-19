@@ -88,9 +88,19 @@ scripts/
 
 - [x] Convert replay-best symbol/regime research into a pre-entry selector without hindsight
 - [ ] Validate the tuned selector on prior months and out-of-sample sessions
+- [x] Make range seeding and ranked range replay exchange-calendar aware
+- [ ] Simplify selector scoring to remove March-specific interaction weights if out-of-sample validation degrades
+- [ ] Add a second low-complexity guard for `bullish confirmed` false positives without breaking the March baseline
+- [ ] Add a live websocket smoke test that validates stock, option, and `trade_updates` subscriptions within plan limits
 - [ ] Validate live stream subscription model
 - [ ] Add live order routing and reconciliation
 - [ ] Export richer daily, weekly, and monthly portfolio reports
+
+Immediate next steps:
+- Use the verified January `+$949` and February `+$993` baselines as the out-of-sample gate before changing selector logic again.
+- Keep the selector simple: only add a second guardrail if it improves January and February without breaking the March `13/13` positive profile.
+- Build a websocket smoke test around Alpaca’s test stream plus the narrow daily option contract set so live stream validation can move from backlog to implementation.
+- Land richer portfolio analytics in CLI summaries before expanding report exports.
 
 ## Risks
 
@@ -204,3 +214,33 @@ scripts/
   - Live stream validation and real order routing are still open backlog items.
 - Handoff to: market-infra, live-trading
 - Next recommended action: validate the selector on February and January sessions, then connect it to live stock/options/trade update streams and paper order submission.
+
+### 2026-03-18 23:55 ET | out-of-sample-validation | in progress
+- Scope: Made range seeding holiday-aware via Alpaca's trading calendar, validated January plus February for `SPY`, `QQQ`, and `IWM`, and added one anti-chase rule to improve out-of-sample selector behavior without breaking the March profile.
+- Files touched: `PROJECT.md`, `src/codex_trader/adapters/alpaca/client.py`, `src/codex_trader/cli/main.py`, `src/codex_trader/services/ingestion.py`, `src/codex_trader/services/portfolio_backtest.py`, `tests/unit/test_ingestion.py`, `tests/unit/test_portfolio_backtest.py`
+- Decisions:
+  - Use Alpaca's market calendar for ingestion instead of assuming every weekday trades.
+  - Treat missing stored-data sessions as skippable for ranked range runs so holidays do not abort validation.
+  - Add only one selector generalization rule for now: reject `early` setups when the trigger candle exceeds `2.5x` the recent 20-candle volume baseline.
+- Validation performed:
+  - `uv run pytest tests/unit/test_ingestion.py -xvs`
+  - `uv run pytest tests/unit/test_portfolio_backtest.py -xvs`
+  - `uv run pytest tests/unit -q`
+  - `uv run codex-trader seed-multi-range --underlyings SPY,QQQ,IWM --start-date 2026-02-02 --end-date 2026-02-27 --strike-distance 4`
+  - `uv run codex-trader seed-multi-range --underlyings SPY,QQQ,IWM --start-date 2026-01-02 --end-date 2026-01-30 --strike-distance 4`
+  - `uv run codex-trader backtest-ranked-range --underlyings SPY,QQQ,IWM --start-date 2026-02-02 --end-date 2026-02-27`
+  - `uv run codex-trader backtest-ranked-range --underlyings SPY,QQQ,IWM --start-date 2026-01-02 --end-date 2026-01-30`
+- Out-of-sample selector results:
+  - `2026-01-02` through `2026-01-30`: `days=20`, `positive_days=12`, `negative_days=8`, `realized_pnl=+$949`
+  - `2026-02-02` through `2026-02-27`: `days=19`, `positive_days=12`, `negative_days=7`, `realized_pnl=+$993`
+  - March in-sample checkpoint remains unchanged:
+    - `2026-03-02` through `2026-03-18`: `days=13`, `positive_days=13`, `negative_days=0`, `realized_pnl=+$5,224`
+- Research notes influencing next steps:
+  - Alpaca's option websocket feed uses `wss://stream.data.alpaca.markets/v1beta1/{feed}` and the option stream is msgpack-only; feed access depends on the active subscription plan.
+  - Alpaca's market-data docs list Basic-plan option websocket limits of `200` quotes and note practical stream-connection limits, so the live validator should subscribe only to the narrow contract set selected by the daily plan.
+  - The biggest remaining out-of-sample misses are still `QQQ early` impulse chases and some `bullish confirmed` setups, so the next strategy step is a second guardrail rather than a wholesale ranking rewrite.
+- Risks / blockers:
+  - The current selector is improved but still not robust enough out of sample to promote directly to live paper trading.
+  - Live stream validation still needs a concrete smoke test against stock, option, and `trade_updates` streams.
+- Handoff to: selector-generalization, market-infra
+- Next recommended action: test a second low-complexity guard for `bullish confirmed` false positives, verify January through March again, then build a live websocket smoke test around the chosen daily contract set.

@@ -301,6 +301,7 @@ def backtest_range(
 ) -> None:
     """Run stored-data multi-trade backtests across a date range."""
     config = load_config()
+    gateway = AlpacaGateway(config)
     initialize_database(config.storage.database_path)
     repository = TradingRepository(config.storage.database_path)
     service = StoredDataBacktestService(
@@ -313,19 +314,26 @@ def backtest_range(
         ),
     )
     results: list[DailyBacktestResult] = []
-    for session_day in _weekday_range(
+    for session_day in gateway.list_trading_days(
         start_date=date.fromisoformat(start_date),
         end_date=date.fromisoformat(end_date),
     ):
         day_results: list[DailyBacktestResult] = []
         for underlying_symbol in _parse_underlyings(underlyings):
-            result = service.run_multi_trade_session(
-                underlying=underlying_symbol,
-                session_date=session_day,
-            )
+            try:
+                result = service.run_multi_trade_session(
+                    underlying=underlying_symbol,
+                    session_date=session_day,
+                )
+            except ValueError as exc:
+                if _is_missing_session_error(exc):
+                    continue
+                raise
             day_results.append(result)
             typer.echo(render_daily_backtest_summary(result))
 
+        if not day_results:
+            continue
         results.extend(day_results)
         best_result = max(day_results, key=lambda item: item.realized_pnl)
         typer.echo(
@@ -344,17 +352,25 @@ def backtest_ranked_range(
 ) -> None:
     """Run the tuned one-trade-per-day selector across a date range."""
     config = load_config()
+    gateway = AlpacaGateway(config)
     initialize_database(config.storage.database_path)
     repository = TradingRepository(config.storage.database_path)
     service = StoredPortfolioBacktestService(
         repository=repository,
         risk=config.risk,
     )
-    results = service.run_range(
-        underlyings=tuple(_parse_underlyings(underlyings)),
+    results = []
+    symbols = tuple(_parse_underlyings(underlyings))
+    for session_day in gateway.list_trading_days(
         start_date=date.fromisoformat(start_date),
         end_date=date.fromisoformat(end_date),
-    )
+    ):
+        try:
+            results.append(service.run_session(underlyings=symbols, session_date=session_day))
+        except ValueError as exc:
+            if _is_missing_session_error(exc):
+                continue
+            raise
     for result in results:
         typer.echo(render_portfolio_run_summary(result))
         typer.echo(
@@ -409,11 +425,8 @@ def _parse_underlyings(value: str) -> list[str]:
     return symbols or ["SPY"]
 
 
-def _weekday_range(start_date: date, end_date: date) -> list[date]:
-    current = start_date
-    days: list[date] = []
-    while current <= end_date:
-        if current.weekday() < 5:
-            days.append(current)
-        current += timedelta(days=1)
-    return days
+def _is_missing_session_error(error: ValueError) -> bool:
+    message = str(error)
+    return (
+        "No underlying bars returned" in message or "No stored replay candidates found" in message
+    )

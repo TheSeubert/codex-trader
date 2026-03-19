@@ -22,6 +22,7 @@ class PortfolioSetup:
     name: str
     start_time: time
     volume_ratio_min: float
+    volume_ratio_max: float | None
     require_opening_range_break: bool
     require_ema200_alignment: bool
     strike_offset: int
@@ -64,6 +65,7 @@ SETUPS = (
         name="early",
         start_time=time(10, 18),
         volume_ratio_min=1.05,
+        volume_ratio_max=2.5,
         require_opening_range_break=False,
         require_ema200_alignment=False,
         strike_offset=0,
@@ -75,6 +77,7 @@ SETUPS = (
         name="confirmed",
         start_time=time(10, 30),
         volume_ratio_min=1.20,
+        volume_ratio_max=None,
         require_opening_range_break=True,
         require_ema200_alignment=True,
         strike_offset=1,
@@ -86,6 +89,7 @@ SETUPS = (
         name="late",
         start_time=time(11, 0),
         volume_ratio_min=1.20,
+        volume_ratio_max=None,
         require_opening_range_break=True,
         require_ema200_alignment=True,
         strike_offset=1,
@@ -215,7 +219,13 @@ class StoredPortfolioBacktestService:
         current = start_date
         while current <= end_date:
             if current.weekday() < 5:
-                runs.append(self.run_session(underlyings=underlyings, session_date=current))
+                try:
+                    runs.append(self.run_session(underlyings=underlyings, session_date=current))
+                except ValueError as exc:
+                    if _is_missing_session_error(exc):
+                        current += timedelta(days=1)
+                        continue
+                    raise
             current += timedelta(days=1)
         return runs
 
@@ -243,6 +253,8 @@ def _find_candidate(
         average_volume = sum(item.volume for item in candles[index - 20 : index]) / 20
         volume_ratio = candle.volume / average_volume if average_volume else 0.0
         if volume_ratio < setup.volume_ratio_min:
+            continue
+        if setup.volume_ratio_max is not None and volume_ratio > setup.volume_ratio_max:
             continue
 
         bullish = candle.close > vwap_series[index] and ema_8[index] > ema_13[index] > ema_48[index]
@@ -359,3 +371,10 @@ def _score_candidate(candidate: PortfolioCandidate, option_entry_price: float) -
     if candidate.setup.name in {"confirmed", "late"} and option_entry_price < 1.0:
         score += RANKING_WEIGHTS["cheap_confirmed"]
     return score
+
+
+def _is_missing_session_error(error: ValueError) -> bool:
+    message = str(error)
+    return (
+        "No stored replay candidates found" in message or "No underlying bars returned" in message
+    )

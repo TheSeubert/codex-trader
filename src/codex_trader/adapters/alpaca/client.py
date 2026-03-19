@@ -14,7 +14,11 @@ from alpaca.data.requests import OptionBarsRequest, OptionChainRequest, StockBar
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import ContractType, OrderSide, PositionIntent, TimeInForce
-from alpaca.trading.requests import GetOptionContractsRequest, LimitOrderRequest
+from alpaca.trading.requests import (
+    GetCalendarRequest,
+    GetOptionContractsRequest,
+    LimitOrderRequest,
+)
 from alpaca.trading.stream import TradingStream
 
 from codex_trader.config.settings import AppConfig
@@ -212,6 +216,11 @@ class AlpacaGateway:
                 )
             )
         return candles
+
+    def list_trading_days(self, start_date: date, end_date: date) -> tuple[date, ...]:
+        """Return the exchange trading days in a closed date range."""
+        calendars = self.trading.get_calendar(GetCalendarRequest(start=start_date, end=end_date))
+        return tuple(item.date for item in calendars)
 
     def submit_limit_order(
         self,

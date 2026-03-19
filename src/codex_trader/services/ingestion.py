@@ -164,19 +164,19 @@ class IngestionService:
         end_date: date,
         strike_distance: int = 5,
     ) -> RangeSeedResult:
-        """Seed all weekdays in a date range for one underlying."""
+        """Seed all market sessions in a date range for one underlying."""
         session_results: list[SessionSeedResult] = []
-        current = start_date
-        while current <= end_date:
-            if current.weekday() < 5:
-                session_results.append(
-                    self.seed_session_dataset(
-                        underlying=underlying,
-                        session_date=current,
-                        strike_distance=strike_distance,
-                    )
+        for session_day in self._gateway.list_trading_days(
+            start_date=start_date,
+            end_date=end_date,
+        ):
+            session_results.append(
+                self.seed_session_dataset(
+                    underlying=underlying,
+                    session_date=session_day,
+                    strike_distance=strike_distance,
                 )
-            current += timedelta(days=1)
+            )
         return RangeSeedResult(sessions=tuple(session_results))
 
 

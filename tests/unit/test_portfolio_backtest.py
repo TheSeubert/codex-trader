@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from codex_trader.config.settings import RiskConfig
 from codex_trader.domain.models import Bias, Candle, ReplayResult
@@ -11,6 +11,7 @@ from codex_trader.services.portfolio_backtest import (
     PortfolioCandidate,
     PortfolioRun,
     StoredPortfolioBacktestService,
+    _find_candidate,
     _score_candidate,
 )
 
@@ -224,3 +225,65 @@ def test_portfolio_run_range_skips_weekends() -> None:
     assert render_portfolio_range_summary(results) == (
         "days=2, positive_days=2, negative_days=0, flat_days=0, realized_pnl=$200.00"
     )
+
+
+def test_portfolio_run_range_skips_missing_holiday_sessions() -> None:
+    class StubPortfolioService(StoredPortfolioBacktestService):
+        def __init__(self) -> None:
+            pass
+
+        def run_session(self, underlyings: tuple[str, ...], session_date: date) -> PortfolioRun:
+            if session_date == date(2026, 1, 19):
+                raise ValueError("No underlying bars returned for SPY on 2026-01-19.")
+            return PortfolioRun(
+                session_date=session_date,
+                underlying="IWM",
+                setup_name="confirmed",
+                bias="bearish",
+                contract_symbol="IWM260120P00000000",
+                replay=ReplayResult(
+                    symbol="IWM",
+                    trades=1,
+                    wins=1,
+                    losses=0,
+                    realized_pnl=75.0,
+                    average_pnl=75.0,
+                    max_win=75.0,
+                    max_loss=75.0,
+                ),
+                entry_time_utc=datetime(2026, 1, 20, 15, 30, tzinfo=UTC),
+                entry_price=0.95,
+                reason="stub",
+                selection_score=8.0,
+            )
+
+    results = StubPortfolioService().run_range(
+        underlyings=("SPY", "QQQ", "IWM"),
+        start_date=date(2026, 1, 16),
+        end_date=date(2026, 1, 20),
+    )
+
+    assert [item.session_date for item in results] == [date(2026, 1, 16), date(2026, 1, 20)]
+
+
+def test_find_candidate_skips_overextended_early_volume() -> None:
+    candles: list[Candle] = []
+    start = datetime(2026, 3, 13, 13, 30, tzinfo=UTC)
+    for index in range(60):
+        close = 100.0 + (index * 0.1)
+        volume = 400.0 if index == 48 else 100.0
+        candles.append(
+            Candle(
+                symbol="QQQ",
+                timestamp=start + timedelta(minutes=index),
+                open=close - 0.05,
+                high=close + 0.1,
+                low=close - 0.1,
+                close=close,
+                volume=volume,
+            )
+        )
+
+    candidate = _find_candidate(symbol="QQQ", candles=candles, setup=SETUPS[0])
+
+    assert candidate is None
