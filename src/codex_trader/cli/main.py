@@ -9,13 +9,26 @@ import typer
 from codex_trader.adapters.alpaca.client import AlpacaGateway
 from codex_trader.config.settings import load_config
 from codex_trader.domain.models import Candle, OptionContract, OptionQuote, OptionRight
-from codex_trader.reporting.summary import render_replay_summary
-from codex_trader.services.backtest import RealDataBacktestService, StoredDataBacktestService
+from codex_trader.reporting.summary import (
+    render_daily_backtest_summary,
+    render_portfolio_range_summary,
+    render_portfolio_run_summary,
+    render_range_backtest_summary,
+    render_replay_summary,
+)
+from codex_trader.services.backtest import (
+    BacktestConfig,
+    DailyBacktestResult,
+    RealDataBacktestService,
+    StoredDataBacktestService,
+)
 from codex_trader.services.ingestion import IngestionService
 from codex_trader.services.planning import PlanningService
+from codex_trader.services.portfolio_backtest import StoredPortfolioBacktestService
 from codex_trader.services.replay import ReplayService
 from codex_trader.storage.database import initialize_database
 from codex_trader.storage.repository import TradingRepository
+from codex_trader.strategies.trend_pullback import StrategyConfig
 from codex_trader.utils.time import to_market_time
 
 app = typer.Typer(help="CLI for codex-trader.")
@@ -99,6 +112,57 @@ def seed_session(
     )
 
 
+@app.command("seed-range")
+def seed_range(
+    underlying: str = "SPY",
+    start_date: str = "2026-03-02",
+    end_date: str = "2026-03-18",
+    strike_distance: int = 3,
+) -> None:
+    """Seed all weekdays in a date range for one underlying."""
+    config = load_config()
+    initialize_database(config.storage.database_path)
+    repository = TradingRepository(config.storage.database_path)
+    service = IngestionService(AlpacaGateway(config), repository)
+    result = service.seed_date_range(
+        underlying=underlying,
+        start_date=date.fromisoformat(start_date),
+        end_date=date.fromisoformat(end_date),
+        strike_distance=strike_distance,
+    )
+    typer.echo(
+        f"underlying={underlying} sessions={len(result.sessions)} "
+        f"underlying_bars={result.underlying_bars} option_contracts={result.option_contracts} "
+        f"option_bars={result.option_bars}"
+    )
+
+
+@app.command("seed-multi-range")
+def seed_multi_range(
+    underlyings: str = "SPY,QQQ,IWM",
+    start_date: str = "2026-03-02",
+    end_date: str = "2026-03-18",
+    strike_distance: int = 3,
+) -> None:
+    """Seed all weekdays in a date range for multiple underlyings."""
+    config = load_config()
+    initialize_database(config.storage.database_path)
+    repository = TradingRepository(config.storage.database_path)
+    service = IngestionService(AlpacaGateway(config), repository)
+    for underlying_symbol in _parse_underlyings(underlyings):
+        result = service.seed_date_range(
+            underlying=underlying_symbol,
+            start_date=date.fromisoformat(start_date),
+            end_date=date.fromisoformat(end_date),
+            strike_distance=strike_distance,
+        )
+        typer.echo(
+            f"underlying={underlying_symbol} sessions={len(result.sessions)} "
+            f"underlying_bars={result.underlying_bars} "
+            f"option_contracts={result.option_contracts} option_bars={result.option_bars}"
+        )
+
+
 @app.command("sample-plan")
 def sample_plan(symbol: str = "SPY") -> None:
     """Build a sample plan from generated candles."""
@@ -157,6 +221,7 @@ def backtest_session(
     typer.echo(
         f"session={result.session_date} bias={result.bias} contract={result.contract_symbol} "
         f"entry_time_et={to_market_time(result.entry_time_utc).isoformat()} "
+        f"exit_time_et={to_market_time(result.exit_time_utc).isoformat()} "
         f"entry_price={result.entry_price:.2f}"
     )
     typer.echo(result.reason)
@@ -183,10 +248,121 @@ def backtest_stored_session(
     typer.echo(
         f"session={result.session_date} bias={result.bias} contract={result.contract_symbol} "
         f"entry_time_et={to_market_time(result.entry_time_utc).isoformat()} "
+        f"exit_time_et={to_market_time(result.exit_time_utc).isoformat()} "
         f"entry_price={result.entry_price:.2f}"
     )
     typer.echo(result.reason)
     typer.echo(render_replay_summary(result.replay))
+
+
+@app.command("backtest-stored-day")
+def backtest_stored_day(
+    underlying: str = "SPY",
+    session_date: str = "2026-03-18",
+    min_volume_ratio: float = 1.2,
+    stop_loss_pct: float = 0.2,
+    target_option_premium: float = 1.75,
+) -> None:
+    """Run the multi-trade stored-data replay for one ET trading day."""
+    config = load_config()
+    initialize_database(config.storage.database_path)
+    repository = TradingRepository(config.storage.database_path)
+    service = StoredDataBacktestService(
+        repository=repository,
+        risk=config.risk,
+        strategy_config=StrategyConfig(min_volume_ratio=min_volume_ratio),
+        backtest_config=BacktestConfig(
+            stop_loss_pct=stop_loss_pct,
+            target_option_premium=target_option_premium,
+        ),
+    )
+    result = service.run_multi_trade_session(
+        underlying=underlying,
+        session_date=date.fromisoformat(session_date),
+    )
+    typer.echo(render_daily_backtest_summary(result))
+    for trade in result.trades:
+        typer.echo(
+            f"{trade.bias} contract={trade.contract_symbol} "
+            f"entry_time_et={to_market_time(trade.entry_time_utc).isoformat()} "
+            f"exit_time_et={to_market_time(trade.exit_time_utc).isoformat()} "
+            f"entry_price={trade.entry_price:.2f} pnl={trade.replay.realized_pnl:.2f}"
+        )
+
+
+@app.command("backtest-range")
+def backtest_range(
+    underlyings: str = "SPY,QQQ,IWM",
+    start_date: str = "2026-03-02",
+    end_date: str = "2026-03-18",
+    min_volume_ratio: float = 1.2,
+    stop_loss_pct: float = 0.2,
+    target_option_premium: float = 1.75,
+) -> None:
+    """Run stored-data multi-trade backtests across a date range."""
+    config = load_config()
+    initialize_database(config.storage.database_path)
+    repository = TradingRepository(config.storage.database_path)
+    service = StoredDataBacktestService(
+        repository=repository,
+        risk=config.risk,
+        strategy_config=StrategyConfig(min_volume_ratio=min_volume_ratio),
+        backtest_config=BacktestConfig(
+            stop_loss_pct=stop_loss_pct,
+            target_option_premium=target_option_premium,
+        ),
+    )
+    results: list[DailyBacktestResult] = []
+    for session_day in _weekday_range(
+        start_date=date.fromisoformat(start_date),
+        end_date=date.fromisoformat(end_date),
+    ):
+        day_results: list[DailyBacktestResult] = []
+        for underlying_symbol in _parse_underlyings(underlyings):
+            result = service.run_multi_trade_session(
+                underlying=underlying_symbol,
+                session_date=session_day,
+            )
+            day_results.append(result)
+            typer.echo(render_daily_backtest_summary(result))
+
+        results.extend(day_results)
+        best_result = max(day_results, key=lambda item: item.realized_pnl)
+        typer.echo(
+            f"best_of_day session={session_day} symbol={best_result.symbol} "
+            f"realized_pnl={best_result.realized_pnl:.2f}"
+        )
+
+    typer.echo(render_range_backtest_summary(results))
+
+
+@app.command("backtest-ranked-range")
+def backtest_ranked_range(
+    underlyings: str = "SPY,QQQ,IWM",
+    start_date: str = "2026-03-02",
+    end_date: str = "2026-03-18",
+) -> None:
+    """Run the tuned one-trade-per-day selector across a date range."""
+    config = load_config()
+    initialize_database(config.storage.database_path)
+    repository = TradingRepository(config.storage.database_path)
+    service = StoredPortfolioBacktestService(
+        repository=repository,
+        risk=config.risk,
+    )
+    results = service.run_range(
+        underlyings=tuple(_parse_underlyings(underlyings)),
+        start_date=date.fromisoformat(start_date),
+        end_date=date.fromisoformat(end_date),
+    )
+    for result in results:
+        typer.echo(render_portfolio_run_summary(result))
+        typer.echo(
+            f"entry_time_et={to_market_time(result.entry_time_utc).isoformat()} "
+            f"entry_price={result.entry_price:.2f} reason={result.reason}"
+        )
+
+    typer.echo(render_portfolio_range_summary(results))
 
 
 def _sample_candles(symbol: str) -> list[Candle]:
@@ -226,3 +402,18 @@ def _sample_quotes(symbol: str) -> list[OptionQuote]:
             )
         )
     return quotes
+
+
+def _parse_underlyings(value: str) -> list[str]:
+    symbols = [item.strip().upper() for item in value.split(",") if item.strip()]
+    return symbols or ["SPY"]
+
+
+def _weekday_range(start_date: date, end_date: date) -> list[date]:
+    current = start_date
+    days: list[date] = []
+    while current <= end_date:
+        if current.weekday() < 5:
+            days.append(current)
+        current += timedelta(days=1)
+    return days

@@ -3,7 +3,12 @@ from pathlib import Path
 
 from codex_trader.config.settings import RiskConfig
 from codex_trader.domain.models import Candle, OptionContract, OptionRight
-from codex_trader.services.backtest import StoredDataBacktestService, _determine_quantity
+from codex_trader.services.backtest import (
+    StoredDataBacktestService,
+    _determine_quantity,
+    _select_contract,
+    _trade_risk_budget,
+)
 from codex_trader.storage.database import initialize_database
 from codex_trader.storage.repository import TradingRepository
 from codex_trader.utils.time import session_bounds_utc
@@ -74,3 +79,51 @@ def test_stored_data_backtest_replays_seeded_session(tmp_path: Path) -> None:
     assert result.bias == "bullish"
     assert result.replay.realized_pnl > 0
     assert result.replay.trades >= 2
+
+
+def test_trade_risk_budget_splits_daily_loss_across_trade_limit() -> None:
+    assert _trade_risk_budget(RiskConfig(max_trades_per_day=3, max_daily_loss=500.0)) == 166.67
+
+
+def test_select_contract_prefers_premium_near_target() -> None:
+    session_date = date(2026, 3, 18)
+    session_start, session_end = session_bounds_utc(session_date)
+    bars_by_symbol = {
+        "SPY260318C00560000": [
+            Candle(
+                symbol="SPY260318C00560000",
+                timestamp=session_start + timedelta(minutes=60),
+                open=3.1,
+                high=3.3,
+                low=3.0,
+                close=3.2,
+                volume=10.0,
+            )
+        ],
+        "SPY260318C00561000": [
+            Candle(
+                symbol="SPY260318C00561000",
+                timestamp=session_start + timedelta(minutes=60),
+                open=1.7,
+                high=1.8,
+                low=1.6,
+                close=1.75,
+                volume=10.0,
+            )
+        ],
+    }
+
+    selected_symbol, _ = _select_contract(
+        underlying="SPY",
+        session_date=session_date,
+        underlying_price=560.2,
+        option_right=OptionRight.CALL,
+        start=session_start + timedelta(minutes=48),
+        end=session_end,
+        option_bar_loader=lambda symbol, _start, _end: bars_by_symbol.get(symbol, []),
+        target_option_premium=1.75,
+        min_option_premium=0.8,
+        max_option_premium=2.8,
+    )
+
+    assert selected_symbol == "SPY260318C00561000"

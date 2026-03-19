@@ -22,6 +22,25 @@ class SessionSeedResult:
     option_bars: int
 
 
+@dataclass(frozen=True)
+class RangeSeedResult:
+    """Summary of a multi-session backfill."""
+
+    sessions: tuple[SessionSeedResult, ...]
+
+    @property
+    def underlying_bars(self) -> int:
+        return sum(item.underlying_bars for item in self.sessions)
+
+    @property
+    def option_contracts(self) -> int:
+        return sum(item.option_contracts for item in self.sessions)
+
+    @property
+    def option_bars(self) -> int:
+        return sum(item.option_bars for item in self.sessions)
+
+
 class IngestionService:
     """Seed SQLite with underlying bars and option chain snapshots."""
 
@@ -137,6 +156,28 @@ class IngestionService:
             option_contracts=option_contracts,
             option_bars=option_bars,
         )
+
+    def seed_date_range(
+        self,
+        underlying: str,
+        start_date: date,
+        end_date: date,
+        strike_distance: int = 5,
+    ) -> RangeSeedResult:
+        """Seed all weekdays in a date range for one underlying."""
+        session_results: list[SessionSeedResult] = []
+        current = start_date
+        while current <= end_date:
+            if current.weekday() < 5:
+                session_results.append(
+                    self.seed_session_dataset(
+                        underlying=underlying,
+                        session_date=current,
+                        strike_distance=strike_distance,
+                    )
+                )
+            current += timedelta(days=1)
+        return RangeSeedResult(sessions=tuple(session_results))
 
 
 def _build_strike_candidates(candles: list[Candle], strike_distance: int) -> list[int]:

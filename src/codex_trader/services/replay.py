@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
 from statistics import mean
 
 from codex_trader.config.settings import RiskConfig
@@ -15,6 +17,16 @@ from codex_trader.domain.models import (
     ReplayResult,
 )
 from codex_trader.domain.positions import PositionManager
+
+
+@dataclass(frozen=True)
+class ReplayExecution:
+    """Detailed replay output for backtest orchestration."""
+
+    result: ReplayResult
+    opened_at: datetime
+    closed_at: datetime
+    closing_reason: str
 
 
 class ReplayService:
@@ -32,6 +44,23 @@ class ReplayService:
         quotes: Iterable[OptionQuote],
     ) -> ReplayResult:
         """Replay a single position against a quote series."""
+        return self.run_position_replay_detailed(
+            contract=contract,
+            entry_price=entry_price,
+            quantity=quantity,
+            stop_price=stop_price,
+            quotes=quotes,
+        ).result
+
+    def run_position_replay_detailed(
+        self,
+        contract: OptionContract,
+        entry_price: float,
+        quantity: int,
+        stop_price: float,
+        quotes: Iterable[OptionQuote],
+    ) -> ReplayExecution:
+        """Replay a single position and return timing details."""
         quote_list = list(quotes)
         if not quote_list:
             raise ValueError("Quote series is required for replay.")
@@ -45,6 +74,8 @@ class ReplayService:
             take_profit_levels=(0.20, 0.40, 0.50),
         )
         trade_pnls: list[float] = []
+        closed_at = quote_list[-1].timestamp
+        closing_reason = "end of replay"
 
         for quote in quote_list:
             decision = self._positions.evaluate_quote(position=position, quote=quote)
@@ -60,6 +91,8 @@ class ReplayService:
                 before = position.realized_pnl
                 position = self._positions.apply_fill(position=position, fill=fill)
                 trade_pnls.append(position.realized_pnl - before)
+                closed_at = fill.timestamp
+                closing_reason = fill.reason
             if position.open_quantity <= 0:
                 break
 
@@ -76,16 +109,23 @@ class ReplayService:
             before = position.realized_pnl
             position = self._positions.apply_fill(position=position, fill=fill)
             trade_pnls.append(position.realized_pnl - before)
+            closed_at = fill.timestamp
+            closing_reason = fill.reason
 
         wins = sum(1 for pnl in trade_pnls if pnl > 0)
         losses = sum(1 for pnl in trade_pnls if pnl <= 0)
-        return ReplayResult(
-            symbol=contract.underlying,
-            trades=len(trade_pnls),
-            wins=wins,
-            losses=losses,
-            realized_pnl=round(sum(trade_pnls), 2),
-            average_pnl=round(mean(trade_pnls), 2),
-            max_win=round(max(trade_pnls), 2),
-            max_loss=round(min(trade_pnls), 2),
+        return ReplayExecution(
+            result=ReplayResult(
+                symbol=contract.underlying,
+                trades=len(trade_pnls),
+                wins=wins,
+                losses=losses,
+                realized_pnl=round(sum(trade_pnls), 2),
+                average_pnl=round(mean(trade_pnls), 2),
+                max_win=round(max(trade_pnls), 2),
+                max_loss=round(min(trade_pnls), 2),
+            ),
+            opened_at=quote_list[0].timestamp,
+            closed_at=closed_at,
+            closing_reason=closing_reason,
         )
