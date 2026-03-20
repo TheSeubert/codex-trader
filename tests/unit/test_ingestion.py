@@ -31,6 +31,16 @@ class StubIngestionService(IngestionService):
         )
 
 
+class StubUnderlyingRangeIngestionService(IngestionService):
+    def __init__(self) -> None:
+        super().__init__(gateway=FakeGateway(), repository=object())
+        self.seeded_ranges: list[tuple[date, date]] = []
+
+    def seed_underlying_range(self, symbol, start, end):  # noqa: ANN001
+        self.seeded_ranges.append((start.date(), end.date()))
+        return 390
+
+
 def test_seed_date_range_uses_exchange_calendar_days() -> None:
     service = StubIngestionService()
 
@@ -46,3 +56,19 @@ def test_seed_date_range_uses_exchange_calendar_days() -> None:
         date(2026, 2, 13),
         date(2026, 2, 17),
     ]
+
+
+def test_seed_underlying_session_range_uses_exchange_calendar_days() -> None:
+    service = StubUnderlyingRangeIngestionService()
+
+    inserted = service.seed_underlying_session_range(
+        underlying="SPY",
+        start_date=date(2026, 2, 13),
+        end_date=date(2026, 2, 17),
+    )
+
+    assert service.seeded_ranges == [
+        (date(2026, 2, 13), date(2026, 2, 13)),
+        (date(2026, 2, 17), date(2026, 2, 17)),
+    ]
+    assert inserted == 780

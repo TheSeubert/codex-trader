@@ -35,8 +35,15 @@ class PositionManager:
 
         intents: list[OrderIntent] = []
         profit_pct = (quote.mid_price - position.entry_price) / position.entry_price
+        stop_grace_active = (
+            position.stop_grace_until is not None and quote.timestamp < position.stop_grace_until
+        )
 
-        if position.stop_at_break_even and quote.bid_price <= position.break_even_price:
+        if (
+            position.stop_at_break_even
+            and quote.bid_price <= position.break_even_price
+            and not stop_grace_active
+        ):
             intents.append(
                 self._close_intent(
                     position=position,
@@ -48,7 +55,7 @@ class PositionManager:
             )
             return PositionDecision(intents=tuple(intents), position=position)
 
-        if quote.bid_price <= position.stop_price:
+        if quote.bid_price <= position.stop_price and not stop_grace_active:
             intents.append(
                 self._close_intent(
                     position=position,

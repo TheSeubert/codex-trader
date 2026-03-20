@@ -6,9 +6,12 @@ from typing import TYPE_CHECKING
 
 from codex_trader.domain.models import ReplayResult
 from codex_trader.services.backtest import DailyBacktestResult
+from codex_trader.utils.options import format_option_symbol, format_option_text
 
 if TYPE_CHECKING:
+    from codex_trader.services.live_trading import LiveTradingResult
     from codex_trader.services.portfolio_backtest import PortfolioRun
+    from codex_trader.services.stream_smoke import StreamChannelStatus, StreamSmokeResult
 
 
 def render_replay_summary(result: ReplayResult) -> str:
@@ -50,7 +53,7 @@ def render_portfolio_run_summary(result: PortfolioRun) -> str:
     """Render one selected multi-symbol day."""
     return (
         f"{result.session_date} {result.underlying} {result.setup_name}: "
-        f"bias={result.bias}, contract={result.contract_symbol}, "
+        f"bias={result.bias}, contract={format_option_symbol(result.contract_symbol)}, "
         f"score={result.selection_score:.2f}, "
         f"realized_pnl=${result.replay.realized_pnl:.2f}"
     )
@@ -65,4 +68,47 @@ def render_portfolio_range_summary(results: list[PortfolioRun]) -> str:
     return (
         f"days={len(results)}, positive_days={positive_days}, negative_days={negative_days}, "
         f"flat_days={flat_days}, realized_pnl=${realized_pnl:.2f}"
+    )
+
+
+def render_stream_channel_status(result: StreamChannelStatus) -> str:
+    """Render one websocket channel smoke-test status."""
+    first_message = result.first_message_et or "none"
+    subscribed = ",".join(result.subscribed_symbols) if result.subscribed_symbols else "-"
+    outcome = "pass" if result.passed else "fail"
+    detail = result.error or result.skipped_reason or "-"
+    return (
+        f"{result.name}: outcome={outcome}, required={result.required_message}, "
+        f"started={result.started}, stopped_cleanly={result.stopped_cleanly}, "
+        f"messages={result.messages_received}, first_message_et={first_message}, "
+        f"subscribed={subscribed}, detail={detail}"
+    )
+
+
+def render_stream_smoke_summary(result: StreamSmokeResult) -> str:
+    """Render a one-line smoke-test summary."""
+    outcome = "pass" if result.passed else "fail"
+    return (
+        f"stream_smoke outcome={outcome}, duration_seconds="
+        f"{round((result.finished_at - result.started_at).total_seconds(), 2):.2f}, "
+        f"option_watchlist={','.join(result.option_watchlist) or '-'}"
+    )
+
+
+def render_live_trading_summary(result: LiveTradingResult) -> str:
+    """Render a concise summary for one live trading run."""
+    selection = "-"
+    if result.selection is not None:
+        selection = (
+            f"{result.selection.candidate.symbol} {result.selection.candidate.setup.name} "
+            f"{result.selection.candidate.bias.value} "
+            f"{format_option_symbol(result.selection.contract.symbol)} "
+            f"x{result.selection.quantity} "
+            f"entry_limit={result.selection.entry_limit_price:.2f}"
+        )
+    return (
+        f"live_run status={result.status}, realized_pnl=${result.realized_pnl:.2f}, "
+        f"trades_completed={result.trades_completed}, previews_seen={result.previews_seen}, "
+        f"entry_order_id={result.entry_order_id or '-'}, exit_orders={len(result.exit_order_ids)}, "
+        f"selection={selection}, detail={format_option_text(result.detail)}"
     )

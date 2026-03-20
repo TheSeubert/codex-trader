@@ -8,7 +8,21 @@ from typing import Any
 
 import yaml
 
+from codex_trader.strategies.levels import LevelDetectionConfig
 from codex_trader.utils.time import EASTERN_TZ
+
+DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS = 365
+
+
+def historical_level_detection_config() -> LevelDetectionConfig:
+    """Return the shared historical-level detection contract for all engines."""
+    return LevelDetectionConfig(
+        swing_window=2,
+        cluster_tolerance_pct=0.003,
+        near_price_band_pct=0.04,
+        min_touches=2,
+        max_levels=12,
+    )
 
 
 @dataclass(frozen=True)
@@ -54,6 +68,7 @@ class AppConfig:
     alpaca: AlpacaConfig
     risk: RiskConfig
     storage: StorageConfig
+    historical_level_lookback_days: int = DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS
 
     @property
     def market_timezone(self) -> str:
@@ -97,4 +112,14 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     storage = StorageConfig(
         database_path=Path(str(raw.get("database_path", "data/trading.db"))),
     )
-    return AppConfig(alpaca=alpaca, risk=risk, storage=storage)
+    return AppConfig(
+        alpaca=alpaca,
+        risk=risk,
+        storage=storage,
+        historical_level_lookback_days=int(
+            raw.get(
+                "historical_level_lookback_days",
+                DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS,
+            )
+        ),
+    )

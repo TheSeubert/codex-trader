@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from statistics import mean
 
 from codex_trader.config.settings import RiskConfig
@@ -42,6 +42,7 @@ class ReplayService:
         quantity: int,
         stop_price: float,
         quotes: Iterable[OptionQuote],
+        stop_grace_minutes: int = 0,
     ) -> ReplayResult:
         """Replay a single position against a quote series."""
         return self.run_position_replay_detailed(
@@ -50,6 +51,7 @@ class ReplayService:
             quantity=quantity,
             stop_price=stop_price,
             quotes=quotes,
+            stop_grace_minutes=stop_grace_minutes,
         ).result
 
     def run_position_replay_detailed(
@@ -59,6 +61,7 @@ class ReplayService:
         quantity: int,
         stop_price: float,
         quotes: Iterable[OptionQuote],
+        stop_grace_minutes: int = 0,
     ) -> ReplayExecution:
         """Replay a single position and return timing details."""
         quote_list = list(quotes)
@@ -72,6 +75,11 @@ class ReplayService:
             entry_price=entry_price,
             stop_price=stop_price,
             take_profit_levels=(0.20, 0.40, 0.50),
+            stop_grace_until=(
+                quote_list[0].timestamp + timedelta(minutes=stop_grace_minutes)
+                if stop_grace_minutes > 0
+                else None
+            ),
         )
         trade_pnls: list[float] = []
         closed_at = quote_list[-1].timestamp

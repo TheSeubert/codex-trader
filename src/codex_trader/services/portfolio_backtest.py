@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
 from codex_trader.adapters.alpaca.client import build_option_symbol
-from codex_trader.config.settings import RiskConfig
+from codex_trader.config.settings import (
+    DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS,
+    RiskConfig,
+    historical_level_detection_config,
+)
 from codex_trader.domain.models import Bias, Candle, OptionContract, OptionRight, ReplayResult
 from codex_trader.services.backtest import _bars_to_quotes, _determine_quantity
 from codex_trader.services.replay import ReplayService
 from codex_trader.storage.repository import TradingRepository
 from codex_trader.strategies.indicators import ema, vwap
-from codex_trader.utils.time import EASTERN_TZ, to_market_time
+from codex_trader.strategies.levels import (
+    BreakHoldRetestMatch,
+    DetectedLevel,
+    LevelDetectionConfig,
+    build_level_book,
+    match_break_hold_retest,
+)
+from codex_trader.utils.time import EASTERN_TZ, session_bounds_utc, to_market_time
 
 
 @dataclass(frozen=True)
@@ -42,6 +53,10 @@ class PortfolioCandidate:
     volume_ratio: float
     score_feature: float
     reason: str
+    level_price: float | None
+    level_strength: float
+    level_score: float
+    has_qualifying_level_context: bool
 
 
 @dataclass(frozen=True)
@@ -56,8 +71,28 @@ class PortfolioRun:
     replay: ReplayResult
     entry_time_utc: datetime
     entry_price: float
+    quantity: int
+    stop_price: float
+    position_cost: float
     reason: str
     selection_score: float
+
+
+IWM_CONFIRMED_BULLISH_NO_CONTEXT_STOP_GRACE_MINUTES = 15
+
+
+@dataclass(frozen=True)
+class PortfolioSelectorConfig:
+    """Historical-level and ranking weights for portfolio selection."""
+
+    historical_lookback_days: int = DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS
+    level_feature_weight: float = 0.005
+    level_score_weight: float = 0.01
+    level_strength_weight: float = 0.005
+    missing_level_penalty: float = 0.10
+    minimum_level_strength: float = 1.0
+    minimum_target_room_pct: float = 0.001
+    level_detection: LevelDetectionConfig = field(default_factory=historical_level_detection_config)
 
 
 SETUPS = (
@@ -120,31 +155,50 @@ RANKING_WEIGHTS = {
     "volume_ratio": -0.8974837552912005,
     "minutes": 0.0,
     "iwm_confirmed": 2.0,
-    "iwm_late": -2.0,
-    "spy_early": 2.231675397017993,
+    "iwm_late": 0.0,
+    "spy_early": 0.0,
     "qqq_early": 0.0,
     "cheap_confirmed": -1.0,
 }
+
+CONFIRMED_STOP_FACTOR = 0.69
 
 
 class StoredPortfolioBacktestService:
     """Pick one trade per day across SPY, QQQ, and IWM using stored data."""
 
-    def __init__(self, repository: TradingRepository, risk: RiskConfig) -> None:
+    def __init__(
+        self,
+        repository: TradingRepository,
+        risk: RiskConfig,
+        selector_config: PortfolioSelectorConfig | None = None,
+    ) -> None:
         self._repository = repository
         self._risk = risk
+        self._selector_config = selector_config or PortfolioSelectorConfig()
 
     def run_session(self, underlyings: tuple[str, ...], session_date: date) -> PortfolioRun:
         """Select the highest-ranked candidate for one trading day."""
         ranked_candidates: list[tuple[float, PortfolioCandidate, str, list[Candle], float]] = []
         for symbol in underlyings:
             stock_bars = self._repository.load_underlying_bars(
-                symbol=symbol, session_date=session_date
+                symbol=symbol,
+                session_date=session_date,
             )
             if not stock_bars:
                 continue
+            historical_levels = self._load_historical_levels(
+                symbol=symbol,
+                session_date=session_date,
+            )
             for setup in SETUPS:
-                candidate = _find_candidate(symbol=symbol, candles=stock_bars, setup=setup)
+                candidate = _find_candidate(
+                    symbol=symbol,
+                    candles=stock_bars,
+                    setup=setup,
+                    historical_levels=historical_levels,
+                    config=self._selector_config,
+                )
                 if candidate is None:
                     continue
                 contract_data = _select_option_contract(
@@ -157,7 +211,11 @@ class StoredPortfolioBacktestService:
                 contract_symbol, option_bars, entry_price = contract_data
                 ranked_candidates.append(
                     (
-                        _score_candidate(candidate=candidate, option_entry_price=entry_price),
+                        _score_candidate(
+                            candidate=candidate,
+                            option_entry_price=entry_price,
+                            config=self._selector_config,
+                        ),
                         candidate,
                         contract_symbol,
                         option_bars,
@@ -172,7 +230,7 @@ class StoredPortfolioBacktestService:
             ranked_candidates,
             key=lambda item: item[0],
         )
-        stop_price = round(entry_price * candidate.setup.stop_factor, 2)
+        stop_price = round(entry_price * _effective_stop_factor(candidate), 2)
         quantity = _determine_quantity(
             entry_price=entry_price,
             stop_price=stop_price,
@@ -190,6 +248,7 @@ class StoredPortfolioBacktestService:
             quantity=quantity,
             stop_price=stop_price,
             quotes=_bars_to_quotes(option_bars),
+            stop_grace_minutes=_stop_grace_minutes_for_candidate(candidate),
         )
         self._repository.save_replay_result(
             run_label=f"{session_date.isoformat()}:{candidate.setup.name}:{candidate.symbol}",
@@ -204,6 +263,9 @@ class StoredPortfolioBacktestService:
             replay=replay,
             entry_time_utc=candidate.candle.timestamp,
             entry_price=entry_price,
+            quantity=quantity,
+            stop_price=stop_price,
+            position_cost=round(entry_price * quantity * 100, 2),
             reason=candidate.reason,
             selection_score=round(selection_score, 4),
         )
@@ -229,11 +291,50 @@ class StoredPortfolioBacktestService:
             current += timedelta(days=1)
         return runs
 
+    def _load_historical_levels(
+        self,
+        *,
+        symbol: str,
+        session_date: date,
+    ) -> list[DetectedLevel]:
+        if not hasattr(self._repository, "load_historical_levels"):
+            return []
+        stored_levels = self._repository.load_historical_levels(
+            symbol=symbol,
+            as_of_date=session_date,
+            lookback_days=self._selector_config.historical_lookback_days,
+            level_config=self._selector_config.level_detection,
+        )
+        if not stored_levels:
+            session_start, _ = session_bounds_utc(session_date)
+            historical_bars = self._repository.load_underlying_bars_between(
+                symbol=symbol,
+                start=session_start
+                - timedelta(days=self._selector_config.historical_lookback_days),
+                end=session_start - timedelta(minutes=1),
+            )
+            stored_levels = build_level_book(
+                historical_bars,
+                session_date=session_date,
+                lookback_days=self._selector_config.historical_lookback_days,
+                config=self._selector_config.level_detection,
+            )
+            self._repository.save_historical_levels(
+                symbol=symbol,
+                as_of_date=session_date,
+                levels=stored_levels,
+                lookback_days=self._selector_config.historical_lookback_days,
+                level_config=self._selector_config.level_detection,
+            )
+        return stored_levels
+
 
 def _find_candidate(
     symbol: str,
     candles: list[Candle],
     setup: PortfolioSetup,
+    historical_levels: list[DetectedLevel],
+    config: PortfolioSelectorConfig,
 ) -> PortfolioCandidate | None:
     closes = [candle.close for candle in candles]
     ema_8 = ema(closes, 8)
@@ -267,34 +368,184 @@ def _find_candidate(
             bearish = bearish and candle.close < opening_range_low
 
         if bullish:
+            if not historical_levels:
+                return PortfolioCandidate(
+                    symbol=symbol,
+                    setup=setup,
+                    bias=Bias.BULLISH,
+                    candle=candle,
+                    volume_ratio=volume_ratio,
+                    score_feature=volume_ratio
+                    + abs(candle.close - vwap_series[index]) / candle.close * 100,
+                    reason=(
+                        f"{symbol} {setup.name} bullish trend with volume_ratio={volume_ratio:.2f}"
+                    ),
+                    level_price=None,
+                    level_strength=0.0,
+                    level_score=0.0,
+                    has_qualifying_level_context=False,
+                )
+            level_match = match_break_hold_retest(
+                candles=candles,
+                index=index,
+                bias=Bias.BULLISH,
+                levels=historical_levels,
+                break_buffer_pct=0.0005,
+                retest_tolerance_pct=0.0010,
+                max_breakout_bars=4,
+            )
+            target_label = ""
+            room_bonus = 0.0
+            has_qualifying_level_context = level_match is not None and _qualifies_level_context(
+                level_match=level_match,
+                historical_levels=historical_levels,
+                candle=candle,
+                bias=Bias.BULLISH,
+                config=config,
+            )
+            if has_qualifying_level_context:
+                target_level = _next_target_level(
+                    levels=historical_levels,
+                    current_price=candle.close,
+                    bias=Bias.BULLISH,
+                    matched_level=level_match.level,
+                )
+                room_bonus = _target_room_pct(candle.close, target_level.price) * 100
+                target_label = f" next_target={target_level.price:.2f}"
             return PortfolioCandidate(
                 symbol=symbol,
                 setup=setup,
                 bias=Bias.BULLISH,
                 candle=candle,
                 volume_ratio=volume_ratio,
-                score_feature=volume_ratio
-                + abs(candle.close - vwap_series[index]) / candle.close * 100,
+                score_feature=(
+                    volume_ratio
+                    + abs(candle.close - vwap_series[index]) / candle.close * 100
+                    + room_bonus
+                    + _level_feature_bonus(level_match, config, has_qualifying_level_context)
+                ),
                 reason=(
                     f"{symbol} {setup.name} bullish trend with volume_ratio={volume_ratio:.2f}"
+                    f"{_level_reason(level_match)}{target_label}"
                 ),
+                level_price=level_match.level.price if level_match is not None else None,
+                level_strength=level_match.level.strength if level_match is not None else 0.0,
+                level_score=level_match.score if level_match is not None else 0.0,
+                has_qualifying_level_context=has_qualifying_level_context,
             )
 
         if bearish:
+            if not historical_levels:
+                return PortfolioCandidate(
+                    symbol=symbol,
+                    setup=setup,
+                    bias=Bias.BEARISH,
+                    candle=candle,
+                    volume_ratio=volume_ratio,
+                    score_feature=volume_ratio
+                    + abs(candle.close - vwap_series[index]) / candle.close * 100,
+                    reason=(
+                        f"{symbol} {setup.name} bearish trend with volume_ratio={volume_ratio:.2f}"
+                    ),
+                    level_price=None,
+                    level_strength=0.0,
+                    level_score=0.0,
+                    has_qualifying_level_context=False,
+                )
+            level_match = match_break_hold_retest(
+                candles=candles,
+                index=index,
+                bias=Bias.BEARISH,
+                levels=historical_levels,
+                break_buffer_pct=0.0005,
+                retest_tolerance_pct=0.0010,
+                max_breakout_bars=4,
+            )
+            target_label = ""
+            room_bonus = 0.0
+            has_qualifying_level_context = level_match is not None and _qualifies_level_context(
+                level_match=level_match,
+                historical_levels=historical_levels,
+                candle=candle,
+                bias=Bias.BEARISH,
+                config=config,
+            )
+            if has_qualifying_level_context:
+                target_level = _next_target_level(
+                    levels=historical_levels,
+                    current_price=candle.close,
+                    bias=Bias.BEARISH,
+                    matched_level=level_match.level,
+                )
+                room_bonus = _target_room_pct(candle.close, target_level.price) * 100
+                target_label = f" next_target={target_level.price:.2f}"
             return PortfolioCandidate(
                 symbol=symbol,
                 setup=setup,
                 bias=Bias.BEARISH,
                 candle=candle,
                 volume_ratio=volume_ratio,
-                score_feature=volume_ratio
-                + abs(candle.close - vwap_series[index]) / candle.close * 100,
+                score_feature=(
+                    volume_ratio
+                    + abs(candle.close - vwap_series[index]) / candle.close * 100
+                    + room_bonus
+                    + _level_feature_bonus(level_match, config, has_qualifying_level_context)
+                ),
                 reason=(
                     f"{symbol} {setup.name} bearish trend with volume_ratio={volume_ratio:.2f}"
+                    f"{_level_reason(level_match)}{target_label}"
                 ),
+                level_price=level_match.level.price if level_match is not None else None,
+                level_strength=level_match.level.strength if level_match is not None else 0.0,
+                level_score=level_match.score if level_match is not None else 0.0,
+                has_qualifying_level_context=has_qualifying_level_context,
             )
 
     return None
+
+
+def _qualifies_level_context(
+    *,
+    level_match: BreakHoldRetestMatch | None,
+    historical_levels: list[DetectedLevel],
+    candle: Candle,
+    bias: Bias,
+    config: PortfolioSelectorConfig,
+) -> bool:
+    if level_match is None:
+        return False
+    if level_match.level.strength < config.minimum_level_strength:
+        return False
+    target_level = _next_target_level(
+        levels=historical_levels,
+        current_price=candle.close,
+        bias=bias,
+        matched_level=level_match.level,
+    )
+    room_pct = _target_room_pct(candle.close, target_level.price)
+    return room_pct >= config.minimum_target_room_pct
+
+
+def _next_target_level(
+    *,
+    levels: list[DetectedLevel],
+    current_price: float,
+    bias: Bias,
+    matched_level: DetectedLevel,
+) -> DetectedLevel:
+    if bias is Bias.BULLISH:
+        for level in sorted(levels, key=lambda item: item.price):
+            if level.price > max(current_price, matched_level.upper_bound):
+                return level
+    else:
+        for level in sorted(levels, key=lambda item: item.price, reverse=True):
+            if level.price < min(current_price, matched_level.lower_bound):
+                return level
+    return matched_level
+
+
+def _target_room_pct(current_price: float, target_price: float) -> float:
+    return abs(target_price - current_price) / current_price
 
 
 def _select_option_contract(
@@ -347,7 +598,17 @@ def _select_option_contract(
     return None
 
 
-def _score_candidate(candidate: PortfolioCandidate, option_entry_price: float) -> float:
+def _effective_stop_factor(candidate: PortfolioCandidate) -> float:
+    if candidate.setup.name == "confirmed":
+        return min(candidate.setup.stop_factor, CONFIRMED_STOP_FACTOR)
+    return candidate.setup.stop_factor
+
+
+def _score_candidate(
+    candidate: PortfolioCandidate,
+    option_entry_price: float,
+    config: PortfolioSelectorConfig,
+) -> float:
     market_time = to_market_time(candidate.candle.timestamp)
     minutes_after_ten = (market_time.hour * 60 + market_time.minute) - 600
     score = (
@@ -359,6 +620,8 @@ def _score_candidate(candidate: PortfolioCandidate, option_entry_price: float) -
         + (RANKING_WEIGHTS["score_feature"] * candidate.score_feature)
         + (RANKING_WEIGHTS["volume_ratio"] * candidate.volume_ratio)
         + (RANKING_WEIGHTS["minutes"] * (minutes_after_ten / 60.0))
+        + (candidate.level_score * config.level_score_weight)
+        + (candidate.level_strength * config.level_strength_weight)
     )
     if candidate.symbol == "IWM" and candidate.setup.name == "confirmed":
         score += RANKING_WEIGHTS["iwm_confirmed"]
@@ -370,7 +633,35 @@ def _score_candidate(candidate: PortfolioCandidate, option_entry_price: float) -
         score += RANKING_WEIGHTS["qqq_early"]
     if candidate.setup.name in {"confirmed", "late"} and option_entry_price < 1.0:
         score += RANKING_WEIGHTS["cheap_confirmed"]
-    return score
+    if not candidate.has_qualifying_level_context and _requires_context_penalty(
+        setup=candidate.setup, bias=candidate.bias
+    ):
+        score -= config.missing_level_penalty
+    return round(score, 4)
+
+
+def _level_feature_bonus(  # noqa: ANN001
+    level_match,
+    config: PortfolioSelectorConfig,
+    has_qualifying_level_context: bool,
+) -> float:
+    if level_match is None or not has_qualifying_level_context:
+        return 0.0
+    return max(0.0, level_match.score * config.level_feature_weight)
+
+
+def _level_reason(level_match) -> str:  # noqa: ANN001
+    if level_match is None:
+        return ""
+    return (
+        f", level={level_match.level.price:.2f}"
+        f", touches={level_match.level.touch_count}"
+        f", break_bars={level_match.bars_since_break}"
+    )
+
+
+def _requires_context_penalty(*, setup: PortfolioSetup, bias: Bias) -> bool:
+    return setup.name in {"confirmed", "late"} and bias is Bias.BULLISH
 
 
 def _is_missing_session_error(error: ValueError) -> bool:
@@ -378,3 +669,14 @@ def _is_missing_session_error(error: ValueError) -> bool:
     return (
         "No stored replay candidates found" in message or "No underlying bars returned" in message
     )
+
+
+def _stop_grace_minutes_for_candidate(candidate: PortfolioCandidate) -> int:
+    if (
+        candidate.symbol == "IWM"
+        and candidate.setup.name == "confirmed"
+        and candidate.bias is Bias.BULLISH
+        and not candidate.has_qualifying_level_context
+    ):
+        return IWM_CONFIRMED_BULLISH_NO_CONTEXT_STOP_GRACE_MINUTES
+    return 0

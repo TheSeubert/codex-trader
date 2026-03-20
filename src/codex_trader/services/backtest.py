@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 from codex_trader.adapters.alpaca.client import AlpacaGateway, build_option_symbol
-from codex_trader.config.settings import RiskConfig
+from codex_trader.config.settings import (
+    DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS,
+    RiskConfig,
+    historical_level_detection_config,
+)
 from codex_trader.domain.models import (
     Bias,
     Candle,
@@ -20,6 +24,11 @@ from codex_trader.domain.models import (
 from codex_trader.domain.risk import DailyRiskManager
 from codex_trader.services.replay import ReplayService
 from codex_trader.storage.repository import TradingRepository
+from codex_trader.strategies.levels import (
+    LevelDetectionConfig,
+    build_level_book,
+    levels_near_price,
+)
 from codex_trader.strategies.trend_pullback import (
     StrategyConfig,
     StrategyEntry,
@@ -89,12 +98,17 @@ class RealDataBacktestService:
         risk: RiskConfig,
         strategy_config: StrategyConfig | None = None,
         backtest_config: BacktestConfig | None = None,
+        historical_lookback_days: int = DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS,
+        level_config: LevelDetectionConfig | None = None,
     ) -> None:
         self._gateway = gateway
         self._repository = repository
         self._risk = risk
         self._strategy = TrendPullbackStrategy(strategy_config)
+        self._strategy_config = strategy_config or StrategyConfig()
         self._backtest_config = backtest_config or BacktestConfig()
+        self._historical_lookback_days = historical_lookback_days
+        self._level_config = level_config or historical_level_detection_config()
 
     def run_session(self, underlying: str, session_date: date) -> BacktestRun:
         """Run the first qualifying trade from live historical data."""
@@ -104,7 +118,16 @@ class RealDataBacktestService:
             start=session_start,
             end=session_end,
         )
-        entries = self._strategy.find_entries(symbol=underlying, candles=stock_bars)
+        historical_levels = self._load_historical_levels(
+            underlying=underlying,
+            session_date=session_date,
+            reference_price=stock_bars[0].open,
+        )
+        entries = self._strategy.find_entries(
+            symbol=underlying,
+            candles=stock_bars,
+            historical_levels=historical_levels,
+        )
         if not entries:
             raise ValueError(
                 f"No qualifying entry signal found for {underlying} on {session_date}."
@@ -120,6 +143,45 @@ class RealDataBacktestService:
             run_label=session_date.isoformat(),
         )
 
+    def _load_historical_levels(
+        self,
+        *,
+        underlying: str,
+        session_date: date,
+        reference_price: float,
+    ) -> list:
+        stored_levels = self._repository.load_historical_levels(
+            symbol=underlying,
+            as_of_date=session_date,
+            lookback_days=self._historical_lookback_days,
+            level_config=self._level_config,
+        )
+        if not stored_levels:
+            session_start, _ = session_bounds_utc(session_date)
+            historical_bars = self._gateway.fetch_stock_bars(
+                symbol=underlying,
+                start=session_start - timedelta(days=self._historical_lookback_days),
+                end=session_start - timedelta(minutes=1),
+            )
+            stored_levels = build_level_book(
+                historical_bars,
+                session_date=session_date,
+                lookback_days=self._historical_lookback_days,
+                config=self._level_config,
+            )
+            self._repository.save_historical_levels(
+                symbol=underlying,
+                as_of_date=session_date,
+                levels=stored_levels,
+                lookback_days=self._historical_lookback_days,
+                level_config=self._level_config,
+            )
+        return levels_near_price(
+            levels=stored_levels,
+            reference_price=reference_price,
+            percent_band=self._level_config.near_price_band_pct,
+        )
+
 
 class StoredDataBacktestService:
     """Run single or multi-trade session backtests from local SQLite bars."""
@@ -130,16 +192,30 @@ class StoredDataBacktestService:
         risk: RiskConfig,
         strategy_config: StrategyConfig | None = None,
         backtest_config: BacktestConfig | None = None,
+        historical_lookback_days: int = DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS,
+        level_config: LevelDetectionConfig | None = None,
     ) -> None:
         self._repository = repository
         self._risk = risk
         self._strategy = TrendPullbackStrategy(strategy_config)
+        self._strategy_config = strategy_config or StrategyConfig()
         self._backtest_config = backtest_config or BacktestConfig()
+        self._historical_lookback_days = historical_lookback_days
+        self._level_config = level_config or historical_level_detection_config()
 
     def run_session(self, underlying: str, session_date: date) -> BacktestRun:
         """Run the first qualifying trade from stored session data."""
         stock_bars = self._load_stock_bars(underlying=underlying, session_date=session_date)
-        entries = self._strategy.find_entries(symbol=underlying, candles=stock_bars)
+        historical_levels = self._load_historical_levels(
+            underlying=underlying,
+            session_date=session_date,
+            reference_price=stock_bars[0].open,
+        )
+        entries = self._strategy.find_entries(
+            symbol=underlying,
+            candles=stock_bars,
+            historical_levels=historical_levels,
+        )
         if not entries:
             raise ValueError(
                 f"No qualifying entry signal found for {underlying} on {session_date}."
@@ -158,7 +234,16 @@ class StoredDataBacktestService:
     def run_multi_trade_session(self, underlying: str, session_date: date) -> DailyBacktestResult:
         """Run up to the configured trade count for one symbol/session."""
         stock_bars = self._load_stock_bars(underlying=underlying, session_date=session_date)
-        entries = self._strategy.find_entries(symbol=underlying, candles=stock_bars)
+        historical_levels = self._load_historical_levels(
+            underlying=underlying,
+            session_date=session_date,
+            reference_price=stock_bars[0].open,
+        )
+        entries = self._strategy.find_entries(
+            symbol=underlying,
+            candles=stock_bars,
+            historical_levels=historical_levels,
+        )
         if not entries:
             return DailyBacktestResult(
                 session_date=session_date,
@@ -229,6 +314,45 @@ class StoredDataBacktestService:
         return lambda symbol, _start, _end: self._repository.load_option_bars(
             symbol=symbol,
             session_date=session_date,
+        )
+
+    def _load_historical_levels(
+        self,
+        *,
+        underlying: str,
+        session_date: date,
+        reference_price: float,
+    ) -> list:
+        stored_levels = self._repository.load_historical_levels(
+            symbol=underlying,
+            as_of_date=session_date,
+            lookback_days=self._historical_lookback_days,
+            level_config=self._level_config,
+        )
+        if not stored_levels:
+            session_start, _ = session_bounds_utc(session_date)
+            historical_bars = self._repository.load_underlying_bars_between(
+                symbol=underlying,
+                start=session_start - timedelta(days=self._historical_lookback_days),
+                end=session_start - timedelta(minutes=1),
+            )
+            stored_levels = build_level_book(
+                historical_bars,
+                session_date=session_date,
+                lookback_days=self._historical_lookback_days,
+                config=self._level_config,
+            )
+            self._repository.save_historical_levels(
+                symbol=underlying,
+                as_of_date=session_date,
+                levels=stored_levels,
+                lookback_days=self._historical_lookback_days,
+                level_config=self._level_config,
+            )
+        return levels_near_price(
+            levels=stored_levels,
+            reference_price=reference_price,
+            percent_band=self._level_config.near_price_band_pct,
         )
 
 

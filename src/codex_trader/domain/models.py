@@ -87,12 +87,29 @@ class ScenarioPlan:
 
 
 @dataclass(frozen=True)
+class PlannedLevel:
+    """A stored historical level surfaced in a daily plan."""
+
+    price: float
+    lower_bound: float
+    upper_bound: float
+    touch_count: int
+    kind: str
+    strength: float
+    first_seen_utc: str
+    last_seen_utc: str
+    significance: str
+
+
+@dataclass(frozen=True)
 class DailyTradePlan:
     """A per-symbol trading plan with three directional scenarios."""
 
     symbol: str
     market_date: str
+    estimated_open_price: float
     scenarios: dict[Bias, ScenarioPlan]
+    levels_in_play: tuple[PlannedLevel, ...]
     context_notes: str
 
 
@@ -151,6 +168,7 @@ class ManagedPosition:
     realized_pnl: float = 0.0
     stop_at_break_even: bool = False
     runner_mode: bool = False
+    stop_grace_until: datetime | None = None
     event_log: list[str] = field(default_factory=list)
 
     @property

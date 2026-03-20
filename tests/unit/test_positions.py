@@ -54,3 +54,36 @@ def test_position_manager_triggers_hard_stop() -> None:
     assert len(decision.intents) == 1
     assert decision.intents[0].quantity == 4
     assert decision.intents[0].reason == "hard stop"
+
+
+def test_position_manager_defers_hard_stop_during_stop_grace() -> None:
+    manager = PositionManager(RiskConfig())
+    position = _position()
+    position.stop_grace_until = datetime(2026, 3, 18, 14, 35, tzinfo=UTC)
+    quote = OptionQuote(
+        symbol=position.contract.symbol,
+        timestamp=datetime(2026, 3, 18, 14, 32, tzinfo=UTC),
+        bid_price=0.68,
+        ask_price=0.72,
+    )
+
+    decision = manager.evaluate_quote(position=position, quote=quote)
+
+    assert decision.intents == ()
+
+
+def test_position_manager_triggers_hard_stop_after_stop_grace_expires() -> None:
+    manager = PositionManager(RiskConfig())
+    position = _position()
+    position.stop_grace_until = datetime(2026, 3, 18, 14, 35, tzinfo=UTC)
+    quote = OptionQuote(
+        symbol=position.contract.symbol,
+        timestamp=datetime(2026, 3, 18, 14, 36, tzinfo=UTC),
+        bid_price=0.68,
+        ask_price=0.72,
+    )
+
+    decision = manager.evaluate_quote(position=position, quote=quote)
+
+    assert len(decision.intents) == 1
+    assert decision.intents[0].reason == "hard stop"

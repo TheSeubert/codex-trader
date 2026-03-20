@@ -25,6 +25,12 @@ def market_date_key(value: datetime) -> str:
     return to_market_time(value).strftime("%Y-%m-%d")
 
 
+def current_market_date(now: datetime | None = None) -> date:
+    """Return the current ET market date."""
+    current = now or datetime.now(tz=UTC)
+    return to_market_time(current).date()
+
+
 def session_bounds_utc(session_date: date) -> tuple[datetime, datetime]:
     """Return regular-hours session bounds in UTC for an ET market date."""
     start = datetime.combine(session_date, time(9, 30), tzinfo=EASTERN_TZ)

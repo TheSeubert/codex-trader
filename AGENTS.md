@@ -79,3 +79,55 @@ This is for code maintenance and hygine.
   - Commit secrets, credentials, or tokens.
   - Edit generated files by hand when a generation workflow exists.
   - Use destructive git operations unless explicitly requested.
+
+## Recommended Subagents
+
+Local agent definitions are available in `/Users/justin/.codex/agents`. For this repository, the most effective roles are below.
+
+### Core execution roles
+
+- `code-mapper`: Use first for non-trivial changes. Best for tracing CLI -> service -> repository -> broker/data adapter paths before editing.
+- `python-pro`: Use for scoped Python implementation in `src/` and `tests/`. Best default write-capable specialist for services, adapters, reporting, and storage fixes.
+- `code-reviewer`: Use after non-trivial changes, especially live-engine, replay, database, and order-state work. Best for regression, state-machine, and maintainability review.
+- `reviewer`: Use for stricter PR-style correctness/security review when the main need is findings, not design discussion.
+
+### Trading and strategy roles
+
+- `quant-analyst`: Use for replay analysis, P&L decomposition, loss-day review, selector tuning, and risk/reward threshold evaluation.
+- `trend-analyst`: Use for evaluating level relevance, trade-plan quality, early-vs-wrong trade behavior, and price-action alignment with the strategy.
+- `risk-manager`: Use for live-trading safety, shutdown-close logic, residual-position handling, order-replace logic, and operational/financial risk review.
+- `research-analyst`: Use for deeper investigation when the question crosses strategy logic, implementation behavior, and evidence synthesis.
+- `data-researcher`: Use when the work is mainly about metrics, dataset quality, coverage gaps, or evidence-backed quantitative questions.
+
+### Workflow and planning roles
+
+- `context-manager`: Use before delegating a large task so downstream agents share the same repo constraints, file anchors, and assumptions.
+- `project-manager`: Use for turning broad goals into sequenced implementation tasks and for updating `PROJECT.md` with realistic completion state.
+- `workflow-orchestrator`: Use when a task needs a staged plan across discovery, implementation, validation, and integration.
+- `agent-organizer`: Use when the main problem is choosing the right subagents and separating boundaries cleanly.
+- `task-distributor`: Use when one large objective needs to be split into concrete parallel sub-tasks with explicit ownership.
+
+### Targeted specialists
+
+- `cli-developer`: Use for `typer` command UX, flag/default behavior, output contracts, and shell-facing workflow changes.
+- `documentation-engineer`: Use for `README.md`, `PROJECT.md`, `docs/`, and operator workflow documentation that must stay aligned to current code.
+- `docs-researcher`: Use when external API/framework behavior must be verified from official docs before coding.
+- `error-detective`: Use for log/trace analysis on a single failure path.
+- `error-coordinator`: Use when several failures may share one root cause and need triage before implementation.
+- `websocket-engineer`: Use for Alpaca stream lifecycle, subscription, reconnect, ordering, and trade-update/quote stream correctness.
+- `tooling-engineer`: Use for local scripts, validation commands, automation glue, and developer workflow utilities.
+- `sql-pro`: Use for SQLite schema, migrations, query correctness, and reporting/backfill SQL review.
+
+### Repo-specific defaults
+
+- Start with `code-mapper` before changing live trading, replay, storage, or reporting logic.
+- Prefer `python-pro` for implementation once the owning path is known.
+- Use `code-reviewer` on any change touching order management, fills, session state, or database persistence.
+- Use `quant-analyst` plus `trend-analyst` together for strategy refinement and loss-day analysis.
+- Use `risk-manager` whenever a change can affect real-money behavior, open-position handling, or broker parity.
+- Use `workflow-orchestrator` or `project-manager` when a task spans research, code changes, tests, and documentation.
+
+### Low-priority for this repo
+
+- UI-focused roles such as `ui-designer`, `ui-fixer`, and `ux-researcher` are only useful if a frontend/operator dashboard becomes part of the repo.
+- `api-designer` and `backend-developer` are lower priority unless this project grows a service/API boundary beyond the current CLI-first architecture.

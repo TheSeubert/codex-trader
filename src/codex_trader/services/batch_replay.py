@@ -8,13 +8,14 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Protocol
 
-from codex_trader.config.settings import RiskConfig
+from codex_trader.config.settings import DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS, RiskConfig
 from codex_trader.services.backtest import (
     BacktestConfig,
     DailyBacktestResult,
     StoredDataBacktestService,
 )
 from codex_trader.storage.repository import TradingRepository
+from codex_trader.strategies.levels import LevelDetectionConfig
 
 
 class SessionBacktester(Protocol):
@@ -106,6 +107,8 @@ class BatchReplayService:
         risk: RiskConfig | None = None,
         *,
         backtest_config: BacktestConfig | None = None,
+        historical_lookback_days: int | None = None,
+        level_config: LevelDetectionConfig | None = None,
         session_backtester: SessionBacktester | None = None,
     ) -> None:
         if session_backtester is None:
@@ -117,6 +120,12 @@ class BatchReplayService:
                 repository=repository,
                 risk=risk,
                 backtest_config=backtest_config,
+                historical_lookback_days=(
+                    historical_lookback_days
+                    if historical_lookback_days is not None
+                    else DEFAULT_HISTORICAL_LEVEL_LOOKBACK_DAYS
+                ),
+                level_config=level_config,
             )
         self._session_backtester = session_backtester
 

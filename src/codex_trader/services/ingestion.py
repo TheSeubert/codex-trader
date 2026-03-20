@@ -56,6 +56,15 @@ class IngestionService:
         """Fetch and store recent minute bars."""
         end = datetime.now(tz=UTC)
         start = end - timedelta(days=lookback_days)
+        return self.seed_underlying_range(symbol=symbol, start=start, end=end)
+
+    def seed_underlying_range(
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+    ) -> int:
+        """Fetch and store minute bars for an arbitrary UTC range."""
         candles = self._gateway.fetch_stock_bars(symbol=symbol, start=start, end=end)
         payload = [
             {
@@ -70,6 +79,26 @@ class IngestionService:
         ]
         self._repository.save_underlying_bars(symbol=symbol, timeframe="1Min", bars=payload)
         return len(payload)
+
+    def seed_underlying_session_range(
+        self,
+        underlying: str,
+        start_date: date,
+        end_date: date,
+    ) -> int:
+        """Seed stored underlying minute bars for each market session in a date range."""
+        inserted = 0
+        for session_day in self._gateway.list_trading_days(
+            start_date=start_date,
+            end_date=end_date,
+        ):
+            session_start, session_end = session_bounds_utc(session_day)
+            inserted += self.seed_underlying_range(
+                symbol=underlying,
+                start=session_start,
+                end=session_end,
+            )
+        return inserted
 
     def seed_option_chain(self, underlying: str, expiration: date) -> int:
         """Fetch and store option chain snapshots for a single expiration."""

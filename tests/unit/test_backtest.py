@@ -11,6 +11,7 @@ from codex_trader.services.backtest import (
 )
 from codex_trader.storage.database import initialize_database
 from codex_trader.storage.repository import TradingRepository
+from codex_trader.strategies.trend_pullback import StrategyConfig
 from codex_trader.utils.time import session_bounds_utc
 
 
@@ -72,7 +73,11 @@ def test_stored_data_backtest_replays_seeded_session(tmp_path: Path) -> None:
     ]
     repository.save_option_bars(contract=contract, timeframe="1Min", bars=option_bars)
 
-    service = StoredDataBacktestService(repository=repository, risk=RiskConfig())
+    service = StoredDataBacktestService(
+        repository=repository,
+        risk=RiskConfig(),
+        strategy_config=StrategyConfig(require_historical_level_retest=False),
+    )
     result = service.run_session(underlying="SPY", session_date=session_date)
 
     assert result.contract_symbol == contract.symbol
